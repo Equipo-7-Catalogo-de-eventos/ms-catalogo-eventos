@@ -18,6 +18,10 @@
       - ORGANIZADOR_SERVICE_URL=${ORGANIZADOR_SERVICE_URL:-http://organizador-service:3000}
       - ENTRADAS_SERVICE_URL=${ENTRADAS_SERVICE_URL:-http://entradas-service:3000}
       - EXTERNAL_TIMEOUT_MS=${EXTERNAL_TIMEOUT_MS:-500}
+      - BROKER_URL=${BROKER_URL:-amqp://ticketu:ticketu_dev@ticketu-rabbitmq:5672/ticketu}
+      - EVENT_EXCHANGE=${EVENT_EXCHANGE:-ticketu.events}
+      - TOPIC_PANEL_CATALOGO=${TOPIC_PANEL_CATALOGO:-panel.evento.catalogo.v1}
+      - BROKER_COLA_CATALOGO=${BROKER_COLA_CATALOGO:-catalogo.panel.eventos}
     networks:
       plataforma-eventos-net:
         aliases:

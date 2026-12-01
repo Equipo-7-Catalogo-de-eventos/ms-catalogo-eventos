@@ -4,7 +4,8 @@ require('dotenv').config();
 
 const swaggerUi = require('swagger-ui-express');
 const eventRoutes = require('./routes/eventRoutes');
-const { precalentarCatalogo } = require('./controllers/eventController');
+const { precalentarCatalogo, eliminarEventoPorPanel, cancelarEventoPorPanel } = require('./controllers/eventController');
+const { iniciarConsumidorPanel } = require('./services/brokerConsumer');
 
 const app = express();
 // Puerto configurable por variable de entorno; por defecto 3000 conforme al API Gateway central
@@ -476,6 +477,23 @@ if (require.main === module) {
     // antes de la primera visita (evita que la primera carga del catálogo supere
     // los 5 s del API Gateway). No bloquea el arranque.
     precalentarCatalogo().catch(() => { });
+
+    // Broker (RabbitMQ): Panel Organizador avisa por 'panel.evento.catalogo.v1' cuando elimina
+    // o cancela un evento. Sin BROKER_URL el catálogo funciona igual, pero no se entera de los borrados.
+    if (process.env.BROKER_URL) {
+      iniciarConsumidorPanel({
+        url: process.env.BROKER_URL,
+        exchange: process.env.EVENT_EXCHANGE || 'ticketu.events',
+        topico: process.env.TOPIC_PANEL_CATALOGO || 'panel.evento.catalogo.v1',
+        cola: process.env.BROKER_COLA_CATALOGO || 'catalogo.panel.eventos',
+        manejadores: {
+          evento_eliminado: eliminarEventoPorPanel,
+          evento_cancelado: cancelarEventoPorPanel
+        }
+      });
+    } else {
+      console.warn('[ms-catalogo-eventos] BROKER_URL no definido: no se recibirán eliminaciones de Panel Organizador.');
+    }
   });
 }
 

@@ -63,6 +63,66 @@ function upsertLocalEvent(mapeado) {
   }
 }
 
+// Eventos que Panel eliminó hace poco (id -> momento). Evita que una sincronización con
+// GET /proximos que ya estaba en curso los vuelva a insertar justo después de borrarlos.
+const eliminadosPorPanel = new Map();
+const TTL_ELIMINADOS_MS = 30 * 60 * 1000;
+
+function fueEliminadoPorPanel(idEvento) {
+  const momento = eliminadosPorPanel.get(idEvento);
+  if (!momento) return false;
+  if (Date.now() - momento > TTL_ELIMINADOS_MS) {
+    eliminadosPorPanel.delete(idEvento);
+    return false;
+  }
+  return true;
+}
+
+function quitarEventoLocal(idEvento) {
+  const idx = eventStore.events.findIndex(e => (e.id_evento || e.evento_id) === idEvento);
+  if (idx >= 0) eventStore.events.splice(idx, 1);
+}
+
+/**
+ * Panel Organizador eliminó un evento (mensaje 'evento_eliminado' por el broker).
+ * Se borra de Supabase y del catálogo en memoria. Es idempotente: si ya no estaba, no pasa nada.
+ * Lanza error si Supabase no responde, para que el mensaje se reintente.
+ */
+async function eliminarEventoPorPanel(idEvento) {
+  eliminadosPorPanel.set(idEvento, Date.now());
+  quitarEventoLocal(idEvento);
+
+  const res = await withTimeout(
+    supabase.from('eventos').delete().eq('id_evento', idEvento).select('id_evento'),
+    5000
+  );
+  if (res.error) {
+    throw new Error(res.error.message);
+  }
+  const borrados = Array.isArray(res.data) ? res.data.length : 0;
+  console.log(`[ms-catalogo-eventos] Evento '${idEvento}' eliminado por Panel (${borrados} fila(s) borradas en Supabase).`);
+}
+
+/**
+ * Panel Organizador canceló un evento (mensaje 'evento_cancelado'). Ocurre, por ejemplo, cuando el
+ * organizador intenta eliminar un evento que ya tiene entradas vendidas: Panel lo cancela en vez de borrarlo.
+ * Se mantiene en el catálogo con estado 'cancelado' (el front muestra la etiqueta "Cancelado").
+ */
+async function cancelarEventoPorPanel(idEvento) {
+  const local = eventStore.getById(idEvento);
+  if (local) local.estado_evento = 'cancelado';
+
+  const res = await withTimeout(
+    supabase.from('eventos').update({ estado_evento: 'cancelado' }).eq('id_evento', idEvento).select('id_evento'),
+    5000
+  );
+  if (res.error) {
+    throw new Error(res.error.message);
+  }
+  const actualizados = Array.isArray(res.data) ? res.data.length : 0;
+  console.log(`[ms-catalogo-eventos] Evento '${idEvento}' cancelado por Panel (${actualizados} fila(s) actualizadas en Supabase).`);
+}
+
 // Sincronización en curso (evita lanzar varias a la vez si llegan muchas peticiones juntas)
 let sincronizacionEnCurso = null;
 
@@ -74,7 +134,7 @@ async function ejecutarSincronizacionConPanel() {
     ultimaSincronizacionExitosa = Date.now();
     const mapeados = eventosPanel
       .map(mapearEventoPanel)
-      .filter(m => m.id_evento);
+      .filter(m => m.id_evento && !fueEliminadoPorPanel(m.id_evento));
 
     // 1. Memoria local: inmediato, así el listado los ve aunque Supabase tarde
     mapeados.forEach(upsertLocalEvent);
@@ -1122,5 +1182,7 @@ module.exports = {
   getEventPrice,
   createEvent,
   updateEventStatus,
-  precalentarCatalogo
+  precalentarCatalogo,
+  eliminarEventoPorPanel,
+  cancelarEventoPorPanel
 };

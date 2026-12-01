@@ -120,8 +120,46 @@ async function consultarEventosProximosOrganizador(limite = 6) {
   return null;
 }
 
+/**
+ * Consulta un evento puntual a Panel Organizador (contrato Catálogo §2.2: GET /organizador/eventos/{id}).
+ * Panel solo lo entrega si está PUBLICADO; si fue eliminado, cancelado o finalizado responde 404.
+ * @param {string} idEvento
+ * @param {number} timeoutMs
+ * @returns {Promise<'publicado'|'no_publicado'|'desconocido'>}
+ */
+async function consultarEstadoEventoOrganizador(idEvento, timeoutMs = 3000) {
+  const normalizedPanelUrl = PANEL_ORGANIZADOR_URL.replace(/\/+$/, '');
+  const ruta = `organizador/eventos/${encodeURIComponent(idEvento)}`;
+  const primaryUrl = normalizedPanelUrl.includes('/api/organizador')
+    ? `${normalizedPanelUrl}/v1/${ruta}`
+    : `${normalizedPanelUrl}/api/v1/${ruta}`;
+  const fallbackUrl = `${DIRECT_PANEL_URL}/api/v1/${ruta}`;
+  const urls = primaryUrl === fallbackUrl ? [primaryUrl] : [primaryUrl, fallbackUrl];
+
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (response.ok) return 'publicado';
+      if (response.status === 404) {
+        // Solo el 404 de Panel ({ error: { codigo: 'EVENT_NOT_FOUND' } }) significa "no publicado".
+        // Un 404 del Gateway (ruta no registrada) NO debe interpretarse como evento borrado.
+        const body = await response.json().catch(() => null);
+        if (body && body.error && body.error.codigo === 'EVENT_NOT_FOUND') return 'no_publicado';
+      }
+    } catch (error) {
+      // probar la siguiente URL
+    }
+  }
+  return 'desconocido';
+}
+
 module.exports = {
   consultarCalificacionesBasicas,
   consultarResenasEvento,
-  consultarEventosProximosOrganizador
+  consultarEventosProximosOrganizador,
+  consultarEstadoEventoOrganizador
 };
