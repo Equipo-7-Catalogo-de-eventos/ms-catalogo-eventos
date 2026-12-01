@@ -4,7 +4,7 @@ require('dotenv').config();
 
 const swaggerUi = require('swagger-ui-express');
 const eventRoutes = require('./routes/eventRoutes');
-const { precalentarCatalogo, eliminarEventoPorPanel, cancelarEventoPorPanel } = require('./controllers/eventController');
+const { precalentarCatalogo, eliminarEventoPorPanel, cancelarEventoPorPanel, guardarEventoPublicadoPorPanel } = require('./controllers/eventController');
 const { iniciarConsumidorPanel } = require('./services/brokerConsumer');
 
 const app = express();
@@ -478,8 +478,8 @@ if (require.main === module) {
     // los 5 s del API Gateway). No bloquea el arranque.
     precalentarCatalogo().catch(() => { });
 
-    // Broker (RabbitMQ): Panel Organizador avisa por 'panel.evento.catalogo.v1' cuando elimina
-    // o cancela un evento. Sin BROKER_URL el catálogo funciona igual, pero no se entera de los borrados.
+    // Broker (RabbitMQ): Panel Organizador avisa por 'panel.evento.catalogo.v1' cuando publica,
+    // actualiza, elimina o cancela un evento. Sin BROKER_URL el catálogo funciona igual, pero no se entera de los borrados.
     if (process.env.BROKER_URL) {
       iniciarConsumidorPanel({
         url: process.env.BROKER_URL,
@@ -487,6 +487,8 @@ if (require.main === module) {
         topico: process.env.TOPIC_PANEL_CATALOGO || 'panel.evento.catalogo.v1',
         cola: process.env.BROKER_COLA_CATALOGO || 'catalogo.panel.eventos',
         manejadores: {
+          evento_publicado: guardarEventoPublicadoPorPanel,
+          evento_actualizado: guardarEventoPublicadoPorPanel,
           evento_eliminado: eliminarEventoPorPanel,
           evento_cancelado: cancelarEventoPorPanel
         }

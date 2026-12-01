@@ -63,7 +63,7 @@ async function procesarMensaje(msg, manejadores, log = console) {
 
     const manejador = tipo ? manejadores[tipo] : null;
     if (!manejador) {
-        // publicado / actualizado los sigue cubriendo la sincronización con Panel (GET /proximos)
+        // Tipo sin manejador: se confirma y se ignora
         return 'ack';
     }
     if (!idEvento) {

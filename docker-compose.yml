@@ -22,6 +22,7 @@
       - EVENT_EXCHANGE=${EVENT_EXCHANGE:-ticketu.events}
       - TOPIC_PANEL_CATALOGO=${TOPIC_PANEL_CATALOGO:-panel.evento.catalogo.v1}
       - BROKER_COLA_CATALOGO=${BROKER_COLA_CATALOGO:-catalogo.panel.eventos}
+      - DB_TIMEOUT_LECTURA_MS=4000      
     networks:
       plataforma-eventos-net:
         aliases:

@@ -54,12 +54,58 @@ let ultimoIntentoSincronizacion = 0;
 const SYNC_SUCCESS_TTL_MS = 5 * 60 * 1000;
 const SYNC_RETRY_COOLDOWN_MS = 60 * 1000;
 
+// Columnas cuyo dueño es Panel Organizador. El resto NO se pisa con datos de Panel:
+//   - stock_actual y estado_evento (agotado) los maneja Entradas (PUT /stock),
+//   - promedio_calificacion y total_resenas vienen de Reseñas,
+//   - cancelado/eliminado llegan por sus propios mensajes del broker.
+// Panel no envía esos datos, así que el mapeo les pone valores por defecto (stock 100, calificación 0)
+// que solo deben usarse al INSERTAR un evento nuevo.
+const CAMPOS_DE_PANEL = [
+  'nombre_evento', 'descripcion_evento', 'lugar_evento', 'fecha_evento', 'hora_evento',
+  'imagen_evento', 'categoria_evento', 'precio_final_evento', 'tipo_evento'
+];
+
+function soloCamposDePanel(mapeado) {
+  const out = {};
+  for (const campo of CAMPOS_DE_PANEL) {
+    if (mapeado[campo] !== undefined) out[campo] = mapeado[campo];
+  }
+  return out;
+}
+
 function upsertLocalEvent(mapeado) {
   const idx = eventStore.events.findIndex(e => (e.id_evento || e.evento_id) === mapeado.id_evento);
   if (idx >= 0) {
-    eventStore.events[idx] = { ...eventStore.events[idx], ...mapeado };
+    eventStore.events[idx] = { ...eventStore.events[idx], ...soloCamposDePanel(mapeado) };
   } else {
     eventStore.events.unshift(mapeado);
+  }
+}
+
+/**
+ * Guarda en Supabase eventos que vienen de Panel (ya mapeados con mapearEventoPanel):
+ *   1. inserta completos los que NO existen (los existentes no se tocan en este paso);
+ *   2. en todos, actualiza solo las columnas de Panel (no pisa stock, estado ni calificaciones).
+ * Lanza error si Supabase falla, para que quien llama pueda reintentar.
+ */
+async function guardarEventosDePanel(mapeados, timeoutMs = 3000) {
+  if (!mapeados.length) return;
+
+  const resInsert = await withTimeout(
+    supabase.from('eventos').upsert(mapeados, { onConflict: 'id_evento', ignoreDuplicates: true }),
+    timeoutMs
+  );
+  if (resInsert.error) throw new Error(resInsert.error.message);
+
+  const resultados = await Promise.allSettled(
+    mapeados.map(m => withTimeout(
+      supabase.from('eventos').update(soloCamposDePanel(m)).eq('id_evento', m.id_evento),
+      timeoutMs
+    ))
+  );
+  const fallo = resultados.find(r => r.status === 'rejected' || (r.value && r.value.error));
+  if (fallo) {
+    throw new Error(fallo.status === 'rejected' ? fallo.reason.message : fallo.value.error.message);
   }
 }
 
@@ -104,6 +150,21 @@ async function eliminarEventoPorPanel(idEvento) {
 }
 
 /**
+ * Panel Organizador publicó o actualizó un evento (mensajes 'evento_publicado' / 'evento_actualizado').
+ * El payload es el mismo formato que GET /proximos (toCatalogoEvento de Panel), así que se usa el mismo mapeo.
+ * Antes, un evento nuevo solo aparecía con la sincronización periódica (hasta 5 min); ahora entra al instante.
+ * Lanza error si Supabase falla, para que el mensaje se reintente.
+ */
+async function guardarEventoPublicadoPorPanel(idEvento, payload) {
+  if (fueEliminadoPorPanel(idEvento)) return; // ya se borró: no resucitarlo
+  if (payload.estado_gestion && String(payload.estado_gestion).toUpperCase() !== 'PUBLICADO') return;
+
+  const mapeado = mapearEventoPanel({ ...payload, id_evento: idEvento });
+  upsertLocalEvent(mapeado);
+  await guardarEventosDePanel([mapeado], 5000);
+}
+
+/**
  * Panel Organizador canceló un evento (mensaje 'evento_cancelado'). Ocurre, por ejemplo, cuando el
  * organizador intenta eliminar un evento que ya tiene entradas vendidas: Panel lo cancela en vez de borrarlo.
  * Se mantiene en el catálogo con estado 'cancelado' (el front muestra la etiqueta "Cancelado").
@@ -140,27 +201,13 @@ async function ejecutarSincronizacionConPanel() {
     mapeados.forEach(upsertLocalEvent);
     if (mapeados.length === 0) return;
 
-    // 2. Supabase: UN solo upsert en lote (antes era un upsert por evento, en serie)
-    let loteOk = false;
+    // 2. Supabase: en lote, sin pisar stock/estado/calificaciones de los que ya existen
     try {
-      const resLote = await withTimeout(
-        supabase.from('eventos').upsert(mapeados, { onConflict: 'id_evento' }),
-        3000
-      );
-      loteOk = !resLote.error;
+      await guardarEventosDePanel(mapeados);
     } catch (e) {
-      loteOk = false;
-    }
-
-    // Si el lote falla (ej. un evento con datos inválidos), se intenta cada uno en paralelo
-    // para no perder los demás, como hacía la versión anterior.
-    if (!loteOk) {
-      await Promise.allSettled(
-        mapeados.map(m => withTimeout(
-          supabase.from('eventos').upsert(m, { onConflict: 'id_evento' }),
-          3000
-        ))
-      );
+      // Si el lote falla (ej. un evento con datos inválidos), se intenta cada uno por separado
+      // para no perder los demás.
+      await Promise.allSettled(mapeados.map(m => guardarEventosDePanel([m])));
     }
   } catch (err) {
     // ignore: la sincronización nunca debe romper el catálogo
@@ -413,6 +460,14 @@ const getEvents = async (req, res) => {
     } catch (dbErr) {
       console.warn(`[ms-catalogo-eventos] Base de datos remota no disponible (${dbErr.message}). Utilizando catálogo local.`);
       const local = eventStore.getAll(req.query);
+      if (local.count === 0 && eventStore.events.length === 0) {
+        // Sin Supabase y sin eventos reales en memoria: se informa el error en vez de
+        // responder una lista vacía (el front muestra "No pudimos cargar" y reintenta solo).
+        return res.status(503).json({
+          success: false,
+          error: 'Catálogo temporalmente no disponible. Intente nuevamente en unos segundos.'
+        });
+      }
       data = local.data;
       count = local.count;
     }
@@ -1184,5 +1239,6 @@ module.exports = {
   updateEventStatus,
   precalentarCatalogo,
   eliminarEventoPorPanel,
-  cancelarEventoPorPanel
+  cancelarEventoPorPanel,
+  guardarEventoPublicadoPorPanel
 };
