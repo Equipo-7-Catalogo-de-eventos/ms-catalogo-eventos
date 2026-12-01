@@ -63,46 +63,119 @@ function upsertLocalEvent(mapeado) {
   }
 }
 
-async function sincronizarConPanelSiEsNecesario() {
-  const now = Date.now();
-  if (ultimaSincronizacionExitosa > 0 && (now - ultimaSincronizacionExitosa) < SYNC_SUCCESS_TTL_MS) {
-    return;
-  }
-  if (ultimoIntentoSincronizacion > 0 && (now - ultimoIntentoSincronizacion) < SYNC_RETRY_COOLDOWN_MS) {
-    return;
-  }
-  ultimoIntentoSincronizacion = now;
+// Sincronización en curso (evita lanzar varias a la vez si llegan muchas peticiones juntas)
+let sincronizacionEnCurso = null;
 
+async function ejecutarSincronizacionConPanel() {
   try {
     const eventosPanel = await consultarEventosProximosOrganizador(10);
-    if (Array.isArray(eventosPanel)) {
-      ultimaSincronizacionExitosa = Date.now();
-      for (const ev of eventosPanel) {
-        const mapeado = mapearEventoPanel(ev);
-        if (mapeado.id_evento) {
-          upsertLocalEvent(mapeado);
-          try {
-            await withTimeout(
-              supabase.from('eventos').upsert(mapeado, { onConflict: 'id_evento' }),
-              2000
-            );
-          } catch (e) {
-            // ignore
-          }
-        }
-      }
+    if (!Array.isArray(eventosPanel)) return;
+
+    ultimaSincronizacionExitosa = Date.now();
+    const mapeados = eventosPanel
+      .map(mapearEventoPanel)
+      .filter(m => m.id_evento);
+
+    // 1. Memoria local: inmediato, así el listado los ve aunque Supabase tarde
+    mapeados.forEach(upsertLocalEvent);
+    if (mapeados.length === 0) return;
+
+    // 2. Supabase: UN solo upsert en lote (antes era un upsert por evento, en serie)
+    let loteOk = false;
+    try {
+      const resLote = await withTimeout(
+        supabase.from('eventos').upsert(mapeados, { onConflict: 'id_evento' }),
+        3000
+      );
+      loteOk = !resLote.error;
+    } catch (e) {
+      loteOk = false;
+    }
+
+    // Si el lote falla (ej. un evento con datos inválidos), se intenta cada uno en paralelo
+    // para no perder los demás, como hacía la versión anterior.
+    if (!loteOk) {
+      await Promise.allSettled(
+        mapeados.map(m => withTimeout(
+          supabase.from('eventos').upsert(m, { onConflict: 'id_evento' }),
+          3000
+        ))
+      );
     }
   } catch (err) {
-    // ignore
+    // ignore: la sincronización nunca debe romper el catálogo
   }
 }
 
+/**
+ * Lanza la sincronización con Panel Organizador si corresponde (respeta TTL y cooldown).
+ * NO se debe esperar sin límite desde un endpoint: el API Gateway corta a los 5 s.
+ * Devuelve la promesa de la sincronización en curso (o una resuelta si no corresponde).
+ */
+function sincronizarConPanelSiEsNecesario() {
+  if (sincronizacionEnCurso) return sincronizacionEnCurso;
+
+  const now = Date.now();
+  if (ultimaSincronizacionExitosa > 0 && (now - ultimaSincronizacionExitosa) < SYNC_SUCCESS_TTL_MS) {
+    return Promise.resolve();
+  }
+  if (ultimoIntentoSincronizacion > 0 && (now - ultimoIntentoSincronizacion) < SYNC_RETRY_COOLDOWN_MS) {
+    return Promise.resolve();
+  }
+  ultimoIntentoSincronizacion = now;
+
+  sincronizacionEnCurso = ejecutarSincronizacionConPanel().finally(() => {
+    sincronizacionEnCurso = null;
+  });
+  return sincronizacionEnCurso;
+}
+
 const withTimeout = (promise, ms = 5000) => {
+  let timer;
   return Promise.race([
     promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout de base de datos (${ms}ms)`)), ms))
-  ]);
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout de base de datos (${ms}ms)`)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
 };
+
+const esperar = (ms) => new Promise(resolve => {
+  const t = setTimeout(resolve, ms);
+  if (typeof t.unref === 'function') t.unref();
+});
+
+// Presupuesto de tiempo de las lecturas: todo el listado debe responder bien por debajo
+// de los 5 s del API Gateway (PROXY_TIMEOUT_MS). Peor caso del listado:
+// espera sync (500) + consulta (2500) + verificación (700) + Reseñas (500) ≈ 4,2 s.
+const ESPERA_MAX_SYNC_MS = 500;
+const DB_TIMEOUT_LECTURA_MS = parseInt(process.env.DB_TIMEOUT_LECTURA_MS, 10) || 2500;
+const DB_TIMEOUT_VERIFICACION_MS = 700;
+
+/**
+ * Calentamiento al arrancar el servicio: abre la conexión con Supabase y deja
+ * sincronizado Panel Organizador, para que la PRIMERA visita al catálogo no pague
+ * la conexión en frío. Además repite la sincronización en segundo plano
+ * (respetando el TTL), así las peticiones casi nunca tienen que esperarla.
+ */
+async function precalentarCatalogo() {
+  try {
+    await withTimeout(
+      supabase.from('eventos').select('id_evento').limit(1),
+      8000
+    );
+    console.log('[ms-catalogo-eventos] Conexión con Supabase precalentada.');
+  } catch (e) {
+    console.warn(`[ms-catalogo-eventos] No se pudo precalentar Supabase (${e.message}). Se usará el catálogo local si es necesario.`);
+  }
+
+  await sincronizarConPanelSiEsNecesario();
+
+  const intervalo = setInterval(() => {
+    sincronizarConPanelSiEsNecesario();
+  }, SYNC_RETRY_COOLDOWN_MS);
+  if (typeof intervalo.unref === 'function') intervalo.unref();
+}
 
 /**
  * GET /api/catalogo/eventos (y /api/v1/events)
@@ -111,8 +184,11 @@ const withTimeout = (promise, ms = 5000) => {
  */
 const getEvents = async (req, res) => {
   try {
-    // Sincronizar proactivamente eventos de Panel si están disponibles
-    await sincronizarConPanelSiEsNecesario();
+    // Sincronizar eventos de Panel EN SEGUNDO PLANO. Solo se espera un máximo corto
+    // (si Panel responde rápido, sus eventos salen en esta misma respuesta); si no,
+    // la respuesta sigue y la sincronización termina sola. Antes se esperaba completa
+    // y podía superar los 5 s del API Gateway en la primera visita.
+    await Promise.race([sincronizarConPanelSiEsNecesario(), esperar(ESPERA_MAX_SYNC_MS)]);
 
     const {
       search,
@@ -234,7 +310,7 @@ const getEvents = async (req, res) => {
     let count;
 
     try {
-      const resQuery = await withTimeout(query);
+      const resQuery = await withTimeout(query, DB_TIMEOUT_LECTURA_MS);
       if (resQuery.error) {
         throw new Error(resQuery.error.message);
       }
@@ -252,7 +328,7 @@ const getEvents = async (req, res) => {
         try {
           const resEnBD = await withTimeout(
             supabase.from('eventos').select('id_evento').in('id_evento', eventosPanelMemoria.map(e => e.id_evento)),
-            1500
+            DB_TIMEOUT_VERIFICACION_MS
           );
           if (!resEnBD.error && Array.isArray(resEnBD.data)) {
             const enBD = new Set(resEnBD.data.map(e => e.id_evento));
@@ -421,7 +497,8 @@ const getEventById = async (req, res) => {
           .from('eventos')
           .select('*')
           .eq('id_evento', id)
-          .single()
+          .single(),
+        DB_TIMEOUT_LECTURA_MS
       );
 
       if (resQuery.error) {
@@ -546,7 +623,8 @@ const getEventReviews = async (req, res) => {
           .from('eventos')
           .select('*')
           .eq('id_evento', id)
-          .single()
+          .single(),
+        DB_TIMEOUT_LECTURA_MS
       );
       if (!resQuery.error && resQuery.data) {
         evento = resQuery.data;
@@ -1043,5 +1121,6 @@ module.exports = {
   getEventServiceInfo,
   getEventPrice,
   createEvent,
-  updateEventStatus
+  updateEventStatus,
+  precalentarCatalogo
 };

@@ -4,6 +4,7 @@ require('dotenv').config();
 
 const swaggerUi = require('swagger-ui-express');
 const eventRoutes = require('./routes/eventRoutes');
+const { precalentarCatalogo } = require('./controllers/eventController');
 
 const app = express();
 // Puerto configurable por variable de entorno; por defecto 3000 conforme al API Gateway central
@@ -470,6 +471,11 @@ if (require.main === module) {
     console.log(`[ms-catalogo-eventos] Servidor ejecutándose en puerto ${PORT}`);
     console.log(`[ms-catalogo-eventos] API Gateway route: http://localhost:${PORT}/api/catalogo/eventos`);
     console.log(`[ms-catalogo-eventos] Swagger UI: http://localhost:${PORT}/api-docs`);
+
+    // Calentamiento: conexión con Supabase + sincronización con Panel Organizador
+    // antes de la primera visita (evita que la primera carga del catálogo supere
+    // los 5 s del API Gateway). No bloquea el arranque.
+    precalentarCatalogo().catch(() => { });
   });
 }
 
